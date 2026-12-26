@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Extract graphics and data tables from the original cartridge image into src/assets.h.
+
+Development-time tool (Python stdlib only).  The generated header is self-contained:
+the game never reads the cartridge image at runtime.  Neutral names are used for the
+generated arrays (tiles, palettes, maps, sprite table, ...).
+
+Usage:
+    python tools/gen_assets.py [--rom game.nes] [--out src/assets.h]
+The cartridge path defaults to $MJ_ROM or game.nes in the current directory.
+"""
+import argparse
+import os
+import pathlib
+import sys
+
+DEFAULT_ROM = os.environ.get("MJ_ROM", "game.nes")
+OUT = pathlib.Path(__file__).resolve().parent.parent / "src" / "assets.h"
+
+
+def load_image(rom_path):
+    rom = pathlib.Path(rom_path).read_bytes()
+    if rom[:4] != b"NES\x1a":
+        raise SystemExit("not an iNES image: %s" % rom_path)
+    prg_banks, chr_banks = rom[4], rom[5]
+    off = 16 + (512 if rom[6] & 4 else 0)
+    prg = rom[off:off + prg_banks * 16384]
+    chr_data = rom[off + prg_banks * 16384:off + prg_banks * 16384 + chr_banks * 8192]
+    if len(prg) != 0x8000 or len(chr_data) != 0x2000:
+        raise SystemExit("expected 32 KB program and 8 KB tile data")
+    return prg, chr_data
+
+
+def sl(prg, addr, n):
+    return prg[addr - 0x8000:addr - 0x8000 + n]
+
+
+def emit_array(lines, name, data, comment):
+    lines.append("/* %s (%d bytes) */" % (comment, len(data)))
+    lines.append("static const uint8_t %s[%d] = {" % (name, len(data)))
+    for i in range(0, len(data), 16):
+        lines.append("    " + ", ".join("0x%02X" % b for b in data[i:i + 16]) + ",")
+    lines.append("};")
+    lines.append("")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rom", default=DEFAULT_ROM)
+    ap.add_argument("--out", default=str(OUT))
+    args = ap.parse_args()
+    prg, chr_data = load_image(args.rom)
+
+    tables = [
+        ("PALETTE_MAIN", 0xE002, 32, "4 background + 4 sprite color sets (32 colors)"),
+        ("PALETTE_RAINBOW", 0xE022, 32, "8 alternate 4-color sets cycled by rainbow levels (byte 3 -> color 3)"),
+        ("TITLE_RLE_CTRL", 0xE042, 27, "run-length control bytes for the decorative game-screen panel"),
+        ("SKYLINE_DATA", 0xE05D, 33, "skyline columns (11 rows x 3 pairs), drawn to the left of the board"),
+        ("ATTR_MAP", 0xE07E, 52, "palette attribute bytes copied into map attribute area"),
+        ("SPRITE_TABLE", 0xE0B2, 256, "default sprite table (64 entries: Y, tile, attr, X)"),
+        ("TITLE_TEXT_HI", 0xE1C6, 9, "title heading tiles"),
+        ("TITLE_TEXT_AUTHOR", 0xE8F6, 13, "author credit tiles"),
+        ("TITLE_TEXT_SCORE", 0xE1B2, 8, "high-score caption tiles"),
+        ("TITLE_TEXT_TOP", 0xE1B5, 5, "title label tiles (upper line)"),
+        ("TITLE_TEXT_MID", 0xE1BA, 7, "title label tiles (middle line)"),
+        ("TITLE_TEXT_BOT", 0xE1C1, 5, "title label tiles (lower line)"),
+        ("BORDER_TOP", 0xE1CF, 5, "top frame strip tiles (written reversed)"),
+        ("BORDER_MID", 0xE1D4, 7, "frame body strip tiles (written reversed)"),
+        ("BOARD_ADDR_PAIRS", 0xE1DB, 32, "16 map address pairs (lo, hi) for frame strips"),
+        ("BOARD_TRIPLES", 0xE1FB, 18, "6 single-tile map patches (hi, lo, tile)"),
+        ("CLOUD_PERIOD", 0xE20E, 10, "cloud animation periods (arbitrary units)"),
+        ("ATTR_MASKS", 0xE218, 8, "attribute clear masks per jewel color (0..7)"),
+        ("ATTR_OFFSETS", 0xE220, 4, "map address offsets for the 2x2 tile blocks"),
+        ("SPEED_TABLE", 0xE8A1, 32, "fall-speed thresholds per rainbow level"),
+        ("GAMEOVER_TEXT", 0xE903, 10, "game-over caption tiles"),
+    ]
+    info = {name: sl(prg, addr, n) for name, addr, n, _ in tables}
+    # sanity signatures
+    assert info["PALETTE_MAIN"][0] == 0x0E and info["PALETTE_MAIN"][4] == 0x0E
+    assert info["TITLE_RLE_CTRL"][0] == 0x20 and info["TITLE_RLE_CTRL"][7] == 0x08
+    assert info["SPRITE_TABLE"][0:4] == bytes([0x19, 0xD0, 0x01, 0xB5])
+    assert info["BORDER_TOP"] == bytes([0xC2, 0xC2, 0x00, 0x00, 0xC1])
+    assert info["BORDER_MID"] == bytes([0xC7, 0xC7, 0xC6, 0xC5, 0xC4, 0xC4, 0xC3])
+    assert info["BOARD_ADDR_PAIRS"][:4] == bytes([0x60, 0x21, 0xA0, 0x20])
+    assert info["BOARD_TRIPLES"] == bytes([0x20, 0x25, 0x01, 0x20, 0x32, 0x03, 0x23, 0x85, 0x8E,
+                                           0x23, 0x92, 0x8F, 0x22, 0x81, 0x37, 0x22, 0x20, 0x00])
+    assert info["ATTR_OFFSETS"] == bytes([0x21, 0x20, 0x01, 0x00])
+    data_e000 = sl(prg, 0xE000, 0x2000)
+    # self-check sum used by the level-up routine: every byte from $E002 up to $FDFF,
+    # loop exits when the high byte reaches $FE (then +2 carries out)
+    total = sum(data_e000[0x002:0x1E00]) & 0xFFFF
+    assert total == (data_e000[1] << 8 | data_e000[0]), "level-up sum mismatch: %04X" % total
+    assert data_e000[0x903:0x90D] == info["GAMEOVER_TEXT"]
+    assert data_e000[0x8F6:0x903] == info["TITLE_TEXT_AUTHOR"]
+
+    lines = [
+        "/* Auto-generated by tools/gen_assets.py from the original image data; do not edit. */",
+        "/* Tiles, palettes, maps, sprite table and lookup tables for the game. */",
+        "#ifndef ASSETS_H",
+        "#define ASSETS_H",
+        "#include <stdint.h>",
+        "",
+    ]
+    emit_array(lines, "TILE_DATA", chr_data, "8 KB of 8x8 2-bit tiles (256 background, 256 sprite)")
+    for name, addr, n, comment in tables:
+        emit_array(lines, name, info[name], comment)
+    emit_array(lines, "DATA_E000", data_e000,
+               "read-only data block: cloud stream source (sequential bytes) and level-up sum bytes")
+    lines.append("#endif /* ASSETS_H */")
+    pathlib.Path(args.out).write_text("\n".join(lines) + "\n", encoding="ascii")
+    print("wrote %s: %d bytes, tiles=%d, tables=%d" % (args.out, pathlib.Path(args.out).stat().st_size,
+                                                         len(chr_data), len(tables) + 1))
+
+
+if __name__ == "__main__":
+    main()

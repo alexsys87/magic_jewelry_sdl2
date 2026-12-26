@@ -1,0 +1,16 @@
+{
+  "title": "Magic Jewelry",
+  "tiles": "src/assets.h:TILE_DATA",
+  "rgb": "src/pallete.h:VIDEO_RGB_TABLE",
+  "themes": {
+    "main": "PALETTE_MAIN"
+  },
+  "layers": {
+    "bg": 0,
+    "spr": 0
+  },
+  "packs": {
+    "template_1x": { "scale": 1 },
+    "hd_smooth_2x": { "scale": 2, "boost": 1.18, "bright": 1.04 }
+  }
+}
